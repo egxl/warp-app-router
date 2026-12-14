@@ -27,9 +27,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\scripts\setup-warp-pr
 ```
 
 What this does:
-- Reuses any existing `wgcf-account.toml`, `wgcf-profile.conf`, `wireproxy.conf`, and any existing Scheduled Task running `wireproxy.exe` (such as `DJStudioWarpProxy` or `UserWarpProxy`).
+- Reuses existing profiles and Scheduled Tasks that run `wireproxy.exe` directly or call `start-warp-hidden.vbs`. Pass `-Force` to update the existing task's action and settings in place and regenerate `wireproxy.conf`.
 - Downloads `wgcf.exe` / `wireproxy.exe`, registers a free WARP profile, writes `wireproxy.conf`, and registers `UserWarpProxy` (`RunLevel Limited`, `AtLogOn`) only when missing.
-- Deploys `common.ps1`, `launch-app.ps1`, and `launch-app.vbs` into `%LOCALAPPDATA%\warp-proxy` (preserving existing custom launchers).
+- Deploys `common.ps1`, `launch-app.ps1`, `launch-app.vbs`, `start-warp-hidden.vbs`, and `probe-warp-endpoints.ps1` into `%LOCALAPPDATA%\warp-proxy`. New and updated tasks use the hidden launcher and an unlimited task runtime.
+- When the first readiness check fails, runs `probe-warp-endpoints.ps1 -Apply`. Use `-NoAutoProbe` to skip this step.
+
+Run `probe-warp-endpoints.ps1` on its own to report which UDP endpoints respond using temporary loopback ports 40100–40102. Pass `-Endpoints` with a list of `host:port` candidates and `-TimeoutSeconds` to change the six-second budget per candidate. `-Apply` selects the first ready endpoint, updates `wireproxy.conf`, restarts wireproxy, and checks the live `/readyz`.
 
 ## Step 2: Wrap Target App
 
@@ -58,7 +61,7 @@ Optional flags for `wrap-gui-app.ps1`:
 - `-ExtraArgs "--flag1","--flag2"` to append app-specific startup arguments
 
 ### CLI Binary
-Creates `%LOCALAPPDATA%\warp-proxy\bin\<name>.cmd` and `<name>.ps1`, ensures `bin` is on User `PATH`, and launches the `.exe` directly after checking `/readyz` so stdin/TTY passes through untouched:
+Always creates `%LOCALAPPDATA%\warp-proxy\bin\<name>.cmd` and adds `bin` to User `PATH` unless `-SkipPathUpdate` is set. Generates `<name>.ps1` under an effective policy of `Bypass`, `Unrestricted`, or `RemoteSigned`, or when `-IncludePs1` is passed. If PowerShell resolves the script first and blocks it, invoke `<name>.cmd` explicitly.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\scripts\wrap-cli.ps1" `
@@ -75,12 +78,20 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\scripts\configure-vsc
 
 ## Step 3: Verify
 
+Use `-ShowMetrics` to print WireGuard counters and handshake time even when the tunnel is ready. Use `-TestDomain <domain>` to compare Windows DNS, WARP-proxied Cloudflare DoH, and direct and proxied HTTPS. Use `-App <id>` to inspect the manifest, wrapper files, live TCP connections, and Electron binary markers.
+
 1. Run [check-warp-proxy.ps1](./scripts/check-warp-proxy.ps1) and confirm:
    - `http://127.0.0.1:40002/readyz` returns `200 OK`
    - `cloudflare.com/cdn-cgi/trace` via `127.0.0.1:40001` reports `warp=on` (or `warp=plus`)
    - `manifest.json` lists `<id>`
 2. For GUI apps, verify the patched `.lnk` points to `wscript.exe` with `launch-app.vbs <id>` and keeps the original icon.
 3. For CLI shims, test in a fresh shell (or via full path to `%LOCALAPPDATA%\warp-proxy\bin\<cmd>.cmd`) with a bounded timeout.
+
+## Browser OAuth and Login Handoff
+
+- `configure-browser-warp.ps1 -Firefox -Mode DoH` enables Cloudflare DNS in Firefox. `-Mode Proxy` routes Firefox HTTP(S) via the WARP proxy. Use `-ProfilePath` to choose a profile explicitly, then restart Firefox.
+- `configure-browser-warp.ps1 -CheckChrome` reports Windows Chrome policy and points to `chrome://settings/security`.
+- `configure-browser-warp.ps1 -TempUserProxy -WaitForEnter` enables the current user's Windows proxy while you finish signing in. Use `-DurationSeconds <n>` for a timed window or `-RestoreUserProxy` to restore a saved proxy manually. The temporary proxy requires a ready WARP tunnel.
 
 ## Rollback / Unwrap
 
@@ -90,4 +101,4 @@ Restore original `.lnk` shortcuts, delete CLI shims, revert `settings.json` prox
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\scripts\unwrap-app.ps1" -Name "<id>"
 ```
 
-For failure modes (UDP 2408 throttling, `ALL_PROXY` gRPC hangs, PowerShell stdin blocks), see [references/troubleshooting.md](./references/troubleshooting.md).
+Use `unwrap-app.ps1 -Name firefox` to remove the managed `user.js` block or `unwrap-app.ps1 -Name user-proxy` to restore saved Windows proxy settings. For login stalls, Electron main-process requests, the Scheduled Task timeout, and shim precedence, see [references/troubleshooting.md](./references/troubleshooting.md).
