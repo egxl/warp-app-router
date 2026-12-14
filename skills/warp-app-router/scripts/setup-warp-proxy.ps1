@@ -5,7 +5,8 @@
 param(
   [switch]$Force,
   [string]$Endpoint = "162.159.192.1:2408",
-  [string]$TaskName = "UserWarpProxy"
+  [string]$TaskName = "UserWarpProxy",
+  [switch]$NoAutoProbe
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,7 +20,7 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
 New-Item -ItemType Directory -Path $binDir -Force | Out-Null
 
 # Always sync generic launcher scripts owned by warp-app-router
-foreach ($file in @("common.ps1", "launch-app.ps1", "launch-app.vbs")) {
+foreach ($file in @("common.ps1", "launch-app.ps1", "launch-app.vbs", "start-warp-hidden.vbs", "probe-warp-endpoints.ps1")) {
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination (Join-Path $dir $file) -Force
 }
 
@@ -95,65 +96,34 @@ if ($Force -or -not (Test-Path -LiteralPath $wireproxyConf)) {
   if (-not (Test-Path -LiteralPath $profileConf)) {
     throw "Cannot build wireproxy.conf: missing $profileConf"
   }
-  $lines = Get-Content -LiteralPath $profileConf
-  $out = New-Object System.Collections.Generic.List[string]
-  $inInterface = $false
-  $inPeer = $false
-  foreach ($line in $lines) {
-    $trim = $line.Trim()
-    if ($trim -eq "[Interface]") {
-      $inInterface = $true
-      $inPeer = $false
-      $out.Add($line)
-      continue
-    }
-    if ($trim -eq "[Peer]") {
-      if ($inInterface) {
-        $out.Add("CheckAlive = 1.1.1.1")
-        $out.Add("CheckAliveInterval = 5")
-      }
-      $inInterface = $false
-      $inPeer = $true
-      $out.Add($line)
-      continue
-    }
-    if ($inInterface -and $trim -match "^DNS\s*=") {
-      $out.Add("DNS = 1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001")
-      continue
-    }
-    if ($inPeer -and $trim -match "^Endpoint\s*=") {
-      $out.Add("Endpoint = $Endpoint")
-      $out.Add("PersistentKeepalive = 25")
-      continue
-    }
-    $out.Add($line)
-  }
-  $out.Add("")
-  $out.Add("[Resolve]")
-  $out.Add("")
-  $out.Add("[Socks5]")
-  $out.Add("BindAddress = 127.0.0.1:40000")
-  $out.Add("")
-  $out.Add("[http]")
-  $out.Add("BindAddress = 127.0.0.1:40001")
-
-  Write-Utf8NoBom -Path $wireproxyConf -Content (($out -join "`n") + "`n")
+  Write-Utf8NoBom -Path $wireproxyConf -Content (New-WarpProxyConfig -ProfilePath $profileConf -Endpoint $Endpoint)
   Write-Output "Wrote $wireproxyConf"
 }
 
 $existingTask = Find-WarpScheduledTask
-if ($existingTask) {
+if ($existingTask -and -not $Force) {
   Write-Output "Reusing existing Scheduled Task: $($existingTask.TaskName)"
 } else {
-  $action = New-ScheduledTaskAction -Execute $wireproxyExe -Argument "-c `"$wireproxyConf`" -i 127.0.0.1:40002 -s" -WorkingDirectory $dir
-  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
-  $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-  Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description "Non-admin user-space Cloudflare WARP proxy (wireproxy)" | Out-Null
-  Write-Output "Registered Scheduled Task: $TaskName"
+  $wscript = Join-Path $env:WINDIR "System32\wscript.exe"
+  $launcher = Join-Path $dir "start-warp-hidden.vbs"
+  $action = New-ScheduledTaskAction -Execute $wscript -Argument "`"$launcher`"" -WorkingDirectory $dir
+  $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+  if ($existingTask) {
+    Set-ScheduledTask -TaskName $existingTask.TaskName -TaskPath $existingTask.TaskPath -Action $action -Settings $settings | Out-Null
+    Write-Output "Updated Scheduled Task: $($existingTask.TaskName)"
+  } else {
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description "Non-admin user-space Cloudflare WARP proxy (wireproxy)" | Out-Null
+    Write-Output "Registered Scheduled Task: $TaskName"
+  }
 }
 
 & (Join-Path $dir "ensure-warp-proxy.ps1")
+if ($LASTEXITCODE -ne 0 -and -not $NoAutoProbe) {
+  Write-Output "WARP did not become ready. Probing alternate UDP endpoints."
+  & (Join-Path $dir "probe-warp-endpoints.ps1") -Apply
+}
 if ($LASTEXITCODE -eq 0) {
   Write-Output "WARP proxy is ready on 127.0.0.1:40001 (health: 127.0.0.1:40002/readyz)."
 } else {
