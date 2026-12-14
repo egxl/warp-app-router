@@ -1,10 +1,12 @@
 <#
 .SYNOPSIS
-  Creates .cmd and .ps1 CLI shims in %LOCALAPPDATA%\warp-proxy\bin routed through the WARP proxy.
+  Creates a WARP-aware .cmd CLI shim and an optional .ps1 shim.
 #>
 param(
   [Parameter(Mandatory = $true)][string]$Name,
-  [Parameter(Mandatory = $true)][string]$ExePath
+  [Parameter(Mandatory = $true)][string]$ExePath,
+  [switch]$IncludePs1,
+  [switch]$SkipPathUpdate
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,24 +33,25 @@ foreach ($file in @("common.ps1", "ensure-warp-proxy.ps1")) {
 
 $cmdPath = Join-Path $binDir "$Name.cmd"
 $ps1Path = Join-Path $binDir "$Name.ps1"
+$cmdExe = $resolvedExe.Replace('%', '%%')
+$ps1Exe = $resolvedExe.Replace("'", "''")
 
 $cmdContent = @"
 @echo off
 setlocal
-powershell.exe -NoProfile -InputFormat None -ExecutionPolicy Bypass -File "%LOCALAPPDATA%\warp-proxy\ensure-warp-proxy.ps1" >nul 2>&1
+powershell.exe -NoProfile -InputFormat None -ExecutionPolicy Bypass -File "%~dp0..\ensure-warp-proxy.ps1" >nul 2>&1
 if %errorlevel% equ 0 (
   set "HTTP_PROXY=http://127.0.0.1:40001"
   set "HTTPS_PROXY=http://127.0.0.1:40001"
   set "NO_PROXY=localhost,127.0.0.1,::1"
   set "NODE_USE_ENV_PROXY=1"
 )
-"$resolvedExe" %*
+"$cmdExe" %*
 exit /b %errorlevel%
 "@
 
 $ps1Content = @"
-`$dir = "`$env:LOCALAPPDATA\warp-proxy"
-& "`$dir\ensure-warp-proxy.ps1" | Out-Null
+& (Join-Path `$PSScriptRoot "..\ensure-warp-proxy.ps1") | Out-Null
 `$proxyReady = (`$LASTEXITCODE -eq 0)
 
 `$saved = @{}
@@ -63,7 +66,7 @@ try {
     `$env:NO_PROXY = "localhost,127.0.0.1,::1"
     `$env:NODE_USE_ENV_PROXY = "1"
   }
-  & "$resolvedExe" @args
+  & '$ps1Exe' @args
   exit `$LASTEXITCODE
 } finally {
   foreach (`$k in `$saved.Keys) {
@@ -73,9 +76,16 @@ try {
 "@
 
 Write-Utf8NoBom -Path $cmdPath -Content ($cmdContent.Replace("`r`n", "`n").Replace("`n", "`r`n"))
-Write-Utf8NoBom -Path $ps1Path -Content ($ps1Content + "`n")
+if ($IncludePs1 -or (Test-PowerShellAllowsLocalScripts)) {
+  Write-Utf8NoBom -Path $ps1Path -Content ($ps1Content + "`n")
+} else {
+  if (Test-Path -LiteralPath $ps1Path -PathType Leaf) { Remove-Item -LiteralPath $ps1Path -Force }
+  $ps1Path = $null
+  Write-Output "Skipped the PowerShell shim under the effective execution policy. Use $Name.cmd or pass -IncludePs1 to generate both shims."
+}
 
-$addedPath = Add-UserPathEntry -Entry $binDir
+$addedPath = $false
+if (-not $SkipPathUpdate) { $addedPath = Add-UserPathEntry -Entry $binDir }
 
 $manifest = Read-WarpManifest
 $apps = $manifest["apps"]
@@ -90,7 +100,8 @@ $apps[$Name] = $appEntry
 $manifest["apps"] = $apps
 Save-WarpManifest -Manifest $manifest
 
-Write-Output "Created CLI shims: $cmdPath, $ps1Path"
+Write-Output "Created CLI shim: $cmdPath"
+if ($ps1Path) { Write-Output "Created CLI shim: $ps1Path" }
 if ($addedPath) {
   Write-Output "Prepended '$binDir' to User PATH. Open a new terminal for PATH changes to take effect."
 }
