@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Unwraps an app recorded in manifest.json: restores shortcuts, removes CLI shims, and reverts settings.json.
+  Rolls back shortcut, CLI, VS Code, Firefox, and user proxy changes recorded in manifest.json.
 #>
 param(
   [Parameter(Mandatory = $true)][string]$Name
@@ -18,9 +18,8 @@ if (-not $apps.ContainsKey($Name)) {
 }
 
 $entry = $apps[$Name]
-$shell = New-Object -ComObject WScript.Shell
-
 if ($entry.ContainsKey("shortcuts") -and $entry["shortcuts"]) {
+  $shell = New-Object -ComObject WScript.Shell
   foreach ($scBackup in @($entry["shortcuts"])) {
     $lnkPath = [string]$scBackup["path"]
     if ([string]::IsNullOrWhiteSpace($lnkPath)) { continue }
@@ -81,6 +80,26 @@ if ($entry.ContainsKey("vscode") -and $entry["vscode"]) {
       }
     }
   }
+}
+
+if ($entry["browser"]) {
+  $browser = $entry["browser"]
+  $userJs = Join-Path $browser.profilePath "user.js"
+  if (Test-Path -LiteralPath $userJs -PathType Leaf) {
+    $original = [IO.File]::ReadAllText($userJs)
+    $remaining = Remove-WarpFirefoxBlock $original
+    if ($browser.createdByWrapper -eq $true -and [string]::IsNullOrWhiteSpace($remaining)) {
+      Remove-Item -LiteralPath $userJs
+    } elseif ($remaining -cne $original) {
+      Write-Utf8NoBom -Path $userJs -Content $remaining
+    }
+    Write-Output "Removed managed Firefox preferences from: $userJs"
+  }
+}
+
+if ($entry["userProxy"]) {
+  Restore-WarpUserProxy -Backup $entry["userProxy"]
+  Write-Output "Restored the previous Windows user proxy settings."
 }
 
 $apps.Remove($Name)
