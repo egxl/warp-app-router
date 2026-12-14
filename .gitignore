@@ -1,0 +1,10 @@
+# Runtime binaries, WireGuard/WARP secrets, logs, and local state
+*.exe
+*.toml
+*.conf
+*.log
+manifest.json
+
+# OS noise
+.DS_Store
+Thumbs.db
